@@ -48,9 +48,14 @@ mosaic-remote://<address>:<port>?token=<pairing token>&fp=<certificate SHA-256, 
 flags         u8: bit 0 = keyframe, bit 1 = a still frame (paused step or seek)
 pts           i64: when to show it, on the stream's clock
 tiles         u8: N, the number of tiles in this frame (1 when enlarged)
-tile times    N × i64: the video time each tile shows in this frame
+per tile      N × 16 bytes:
+                time    i64: the video time this tile shows in this frame
+                x, y    u16 each: the tile's top-left corner in the frame, in pixels
+                w, h    u16 each: its size, in pixels
 access unit   the rest: H.264, Annex B (start codes); SPS and PPS before every keyframe
 ```
+
+The tiles are packed in the frame in rows, left to right, in tile order (tile 0 is the first part). The app cuts the decoded frame into one view per tile using these rectangles; it never relies on the layout itself, so the computer may change how it packs them.
 
 The tile times make markers precise: when a finger touches **Start**, the app takes the time of the tile shown at that moment.
 

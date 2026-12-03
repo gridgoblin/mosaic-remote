@@ -16,6 +16,7 @@ This file records what was decided and why. The messages themselves are in [PROT
 | Client | A native iOS app, "Mosaic", in Swift, built unsigned by GitHub Actions and installed with SideStore |
 | Engine | GStreamer: decoding on the NVIDIA GPU, the grid composed and encoded live (no restart to seek) |
 | Transport | H.264 frames and AAC sound over one TLS connection, decoded by Apple's hardware decoder |
+| Tiles on the wire | One video, with the tiles packed in it like a sheet of stamps. The phone cuts it into separate tile views (see "One video, separate tiles") |
 | Quality | 1920x1080, 30 fps, about 10 Mbit/s |
 | Start | A command: `mosaic-remote serve` |
 | Access | QR pairing: the phone keeps its own secret. The computer has a fixed address, set in the router |
@@ -24,6 +25,20 @@ This file records what was decided and why. The messages themselves are in [PROT
 | Disconnect, locked screen | Pause and stop encoding; reconnecting resumes at the same point |
 | Markers | The server refuses to start while mosaic is open, so only one program edits them |
 | Scope | Everything in the first version: watching, controls, picker, tagging, all gestures |
+
+## One video, separate tiles
+
+Sending 9 separate streams was considered once the grid was capped at 3x3, and rejected:
+
+- **Decoders:** the phone would need 9 hardware decoders at once, and iOS's limit on that is undocumented.
+- **Keeping in step:** the tiles would have to be kept in step on the phone, across 9 streams that each arrive with their own delays.
+- **The computer:** it would make 9 encodes instead of 1. The GPU allows that (10 at once were tested), but the costliest step, shrinking each tile, is needed either way.
+
+Separate tiles only matter on the phone, for animations, spacing and layout. So:
+
+- **On the computer:** it sends **one** video, with the tiles packed in a rows × columns layout across the 1920x1080 frame. Every frame says, for each tile, where it sits in the frame and which video time it shows (see PROTOCOL.md).
+- **On the phone:** the app cuts every decoded frame into separate tile views: one layer per tile, all showing the same decoded image, each cropped to its tile. No copies are made, and the phone still decodes a single video. The tiles are then laid out natively: spacing, rounded corners, touch targets, and a layout that suits the screen rather than a fixed 16:9 picture.
+- **Enlarging feels instant:** a tapped tile grows smoothly at once from its low-resolution picture, and the full-resolution picture replaces it about 0.3 s later, when the computer has switched. Going back to the grid works the same way in reverse.
 
 ## Behaviour on the phone
 
@@ -123,7 +138,7 @@ The server runs in mosaic's virtualenv, since it needs mosaic, mosaic-tagger and
 | Language, UI | Swift, SwiftUI; landscape only |
 | Minimum iOS | iOS 26 |
 | Connection | Network.framework, TLS that accepts only the certificate whose fingerprint was in the QR code |
-| Video | H.264 into `AVSampleBufferDisplayLayer` (hardware decoding) |
+| Video | H.264 decoded by VideoToolbox (`VTDecompressionSession`, hardware). Each decoded image is shown by one Core Animation layer per tile, all sharing that image, each cropped with `contentsRect` to its tile from the frame's header |
 | Sound | AAC into `AVSampleBufferAudioRenderer`, kept in step with the picture by `AVSampleBufferRenderSynchronizer` |
 | Pairing | The camera reads the QR code; the secret goes in the Keychain |
 | Screens | Pairing, Picker, Player (full screen), Marker editor (sheet) |

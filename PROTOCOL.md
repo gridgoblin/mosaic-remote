@@ -68,7 +68,7 @@ pts           i64: on the stream's clock, like the video
 data          the rest: one raw AAC-LC frame (no ADTS header)
 ```
 
-The AAC configuration (AudioSpecificConfig, base64) comes in the state, as `audio.config`.
+The AAC configuration (AudioSpecificConfig, base64) comes in the state, as `audio.config`. For now the sound isn't streamed: `audio` is `null`, and no `audio` frame is sent.
 
 ## State
 
@@ -119,6 +119,10 @@ Videos and folders are named by **ids**, never by paths: `<folder number>/<path 
 | `marker_edit` | `id`, and any of `start`, `end`, `tags` | |
 | `marker_delete` | `id` | |
 
+For now, the marker commands answer `{"ok": false, "error": "Markers can't be changed from the phone yet."}`: writing markers waits for the tagger's store and its lock (see DESIGN.md). Until then, a marker's `id` is made from its times and tags, so it changes when the marker does.
+
+A command that can't be done answers `ok: false` with a sentence to show (an id outside the chosen folders, a number out of range, `part` with no tile enlarged…). `grid` with no video open sets the grid for the next one. `frame` and `step` pause first.
+
 ## When the phone goes away
 
 The server pauses and stops encoding when one of these happens:
@@ -127,4 +131,6 @@ The server pauses and stops encoding when one of these happens:
 - no `ping` arrives for 5 seconds;
 - the app goes to the background.
 
-The app sends a `pause` before it goes, when it can. When the phone reconnects, the server sends the whole state and a keyframe, and stays paused until it receives `play`.
+The app sends a `pause` before it goes, when it can. After 5 seconds without a ping, the server closes the connection. When the phone reconnects, the server sends the whole state and a keyframe, and stays paused until it receives `play`.
+
+If the phone can't take the frames as fast as they come (more than 1.5 s of them waiting), the server drops frames up to the next keyframe, which it asks for at once: the phone never gets a picture with pieces missing.

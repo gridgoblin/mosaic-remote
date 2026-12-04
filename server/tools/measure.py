@@ -118,7 +118,7 @@ def main():
               f"(median {sorted(delays)[len(delays) // 2] * 1000:.0f} ms)")
 
     # The picture: a seek to a known point, then one second of play, written out.
-    position = 12.5
+    position = round(min(12.5, grid.part * 0.6), 3)
     first = got.mark()
     grid.seek(position)
     grid.tick()
@@ -131,7 +131,8 @@ def main():
         for _at, frame in got.frames[first:]:
             f.write(frame.data)
     png = os.path.join(out, "after-seek.png")
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", stream, "-frames:v", "1", png], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", stream,
+                    "-frames:v", "1", "-update", "1", png], check=True)
     print(f"wrote {stream} and {png}: tile n should show {position} s + n x {grid.part:.3f} s")
     for n, (t, rect) in enumerate(got.frames[first][1].tiles):
         print(f"  tile {n} at {rect}: {t:.3f} s (expected {grid.offset(n) + position:.3f})")

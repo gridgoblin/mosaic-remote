@@ -93,6 +93,11 @@ def h264_output():
     return parse, caps
 
 
+def frame_number(pts):
+    """The output frame a time (ns, on the stream's clock) belongs to."""
+    return round(pts * FPS / Gst.SECOND)
+
+
 def buffer_bytes(buffer):
     return buffer.extract_dup(0, buffer.get_size())
 
@@ -185,7 +190,7 @@ class Packer:
         for element in (mixer, caps, self.encoder, parse, out_caps, self.sink):
             self.pipeline.add(element)
         chain = (mixer, caps, self.encoder, parse, out_caps, self.sink)
-        for a, b in zip(chain, chain[1:]):
+        for a, b in zip(chain, chain[1:], strict=False):
             a.link(b)
         self.sources = []
         for x, y, w, h in rects:
@@ -227,7 +232,10 @@ class Packer:
                 continue
             buffer = sample.get_buffer()
             keyframe = not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT)
-            self.on_frame(buffer_bytes(buffer), buffer.pts, keyframe)
+            # NVENC moves its timestamps an hour on (so that decoding times never go
+            # below zero), and says so in its segment: the running time is ours again.
+            pts = sample.get_segment().to_running_time(Gst.Format.TIME, buffer.pts)
+            self.on_frame(buffer_bytes(buffer), pts, keyframe)
 
     def close(self):
         for source in self.sources:
@@ -244,30 +252,42 @@ class Frame:
     pts: int  # nanoseconds, on the stream's clock
     keyframe: bool
     tiles: list  # [(video time, (x, y, w, h))], in tile order
+    still: bool = False  # made while paused: a seek or a frame step
 
 
 class Grid:
     """The parts of one video in a rows x cols grid, played in step.
 
     position is the point within the parts, from 0 to `part` (like mosaic's time bar).
-    Call tick() for each output frame, or run() to play in real time."""
+    Call tick() for each output frame, or run() to play in real time.
 
-    def __init__(self, path, rows, cols, on_frame, info=None):
+    offsets and part, when given, choose other stretches of the video than the parts
+    of the grid: an enlarged tile is a 1x1 grid with its part's offset and length."""
+
+    def __init__(self, path, rows, cols, on_frame, info=None, offsets=None,
+                 part=None):
         self.info = info or probe(path)
         self.parts = rows * cols
-        self.part = self.info.duration / self.parts
+        self.part = part if part is not None else self.info.duration / self.parts
+        if offsets is None:
+            offsets = [n * self.part for n in range(self.parts)]
+        self.offsets = offsets
+        if len(self.offsets) != self.parts:
+            raise ValueError("one offset per tile")
         self.rects = tile_rects(rows, cols)
         self.on_frame = on_frame
         self.tiles = [Tile(path, w, h) for _x, _y, w, h in self.rects]
         self.position = 0.0
         self.playing = False
+        self.loop = True  # at the end of the parts: from their start again, or stop (ended)
+        self.ended = False
         self._pts = 0
         self._shown = {}  # pts → the tiles' video times, until the frame is encoded
         self._lock = threading.Lock()
         self.packer = Packer(self.rects, self._encoded)
 
     def offset(self, n):
-        return n * self.part
+        return self.offsets[n]
 
     def open(self, position=0.0):
         """Opens every tile at its point, in parallel (each waits for its decoder)."""
@@ -280,7 +300,11 @@ class Grid:
             thread.join()
 
     def seek(self, position):
-        self.position = min(max(position, 0.0), self.part)
+        self.ended = False
+        # The part's own last frame at most: the next part's start is the end of the
+        # file for the last tile, where there is no frame to show.
+        last = max(self.part - 1 / self.info.fps, 0.0)
+        self.position = min(max(position, 0.0), last)
         for n, tile in enumerate(self.tiles):
             tile.seek(self.offset(n) + self.position)
         self.packer.keyframe()
@@ -292,14 +316,20 @@ class Grid:
         if any(frame is None for frame in frames):
             return False
         with self._lock:
-            self._shown[self._pts] = [at for _sample, at in frames]
+            times = [at for _sample, at in frames]
+            self._shown[frame_number(self._pts)] = (times, not self.playing)
         self.packer.push([sample for sample, _at in frames], self._pts)
         self._pts += Gst.SECOND // FPS
         if self.playing:
             self.position += TICK
-            if self.position >= self.part:
-                self.position = 0.0  # the prototype loops; the server goes to the next video
-                self.seek(0.0)
+            if self.position >= self.part - TICK / 2:
+                if self.loop:
+                    self.position = 0.0
+                    self.seek(0.0)
+                else:
+                    self.position = max(self.part - TICK, 0.0)
+                    self.playing = False
+                    self.ended = True  # the server goes on to the next video or part
         return True
 
     def run(self, seconds, paced=True):
@@ -323,9 +353,11 @@ class Grid:
 
     def _encoded(self, data, pts, keyframe):
         with self._lock:
-            times = self._shown.pop(pts, None)
+            # The compositor puts its frames on its own grid of times, a nanosecond or
+            # so from ours: frames are matched by their number.
+            times, still = self._shown.pop(frame_number(pts), (None, False))
         tiles = list(zip(times or [], self.rects, strict=False))
-        self.on_frame(Frame(data, pts, keyframe, tiles))
+        self.on_frame(Frame(data, pts, keyframe, tiles, still))
 
     def close(self):
         self.packer.close()

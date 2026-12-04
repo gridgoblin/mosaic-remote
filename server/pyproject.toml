@@ -7,6 +7,10 @@ requires-python = ">=3.11"
 dependencies = ["mosaic>=0.1,<1", "mosaic-tagger>=0.1,<1", "PyGObject>=3.50"]
 version = "0.1.0"
 
+[project.optional-dependencies]
+qr = ["segno>=1.6"]  # the pairing QR code in the terminal
+test = ["pytest>=8"]
+
 [project.scripts]
 mosaic-remote = "mosaic_remote.cli:main"
 

@@ -5,8 +5,10 @@ import hashlib
 import itertools
 import json
 import ssl
+import struct
 
 from mosaic_remote.protocol import (
+    AUDIO,
     COMMAND,
     HELLO,
     PING,
@@ -28,6 +30,7 @@ class Client:
         self.state = {}
         self.states = []  # every state message, as sent
         self.videos = []  # (flags, pts, tiles, data)
+        self.audios = []  # (pts in µs, raw AAC frame)
         self.pongs = []
         self.replies = {}
         self.ids = itertools.count(1)
@@ -74,6 +77,8 @@ class Client:
                     self.state.update(change)
                 elif kind == VIDEO:
                     self.videos.append(parse_video(payload))
+                elif kind == AUDIO:
+                    self.audios.append((struct.unpack_from(">q", payload)[0], payload[8:]))
                 elif kind == PONG:
                     self.pongs.append(payload)
                 self.changed.set()

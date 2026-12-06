@@ -76,16 +76,22 @@ async def serve(config, address, pair):
     from .controller import Controller
     from .engine import probe
     from .library import Library
-    from .markers import MarkerBook
+    from .markers import MarkerBook, MarkersLocked
     from .server import Server
     from .stream import Stream
 
+    try:
+        markers = MarkerBook()
+    except MarkersLocked as locked:
+        print(f"mosaic-remote: Close mosaic first: it is using the markers ({locked.holder}).",
+              file=sys.stderr)
+        return 1
     cert, key = certs.ensure()
     devices = Devices()
-    markers = MarkerBook()
     library = Library(config.folders, markers)
     controller = Controller(
-        library, markers, lambda on_frame, on_end: Stream(on_frame, on_end), probe
+        library, markers,
+        lambda on_frame, on_end, on_audio: Stream(on_frame, on_end, on_audio=on_audio), probe,
     )
     server = Server(controller, devices, certs.server_context(cert, key))
     try:

@@ -68,7 +68,9 @@ pts           i64: on the stream's clock, like the video
 data          the rest: one raw AAC-LC frame (no ADTS header)
 ```
 
-The AAC configuration (AudioSpecificConfig, base64) comes in the state, as `audio.config`. For now the sound isn't streamed: `audio` is `null`, and no `audio` frame is sent.
+The sound is always AAC-LC, 48 kHz, stereo, whatever the file has: the state's `audio` says so, with its AudioSpecificConfig (base64, `EZA=`). Each frame is 1024 samples. Its `pts` is on the same clock as the pictures, so the app plays them together. The grid, and a file without sound, send no `audio` frames.
+
+The volume and mute in the state are applied by the app, to the sound it plays.
 
 ## State
 
@@ -84,7 +86,7 @@ The AAC configuration (AudioSpecificConfig, base64) comes in the state, as `audi
   "playing": true,
   "volume": 80,
   "muted": false,
-  "audio": {"codec": "aac", "config": "EBA="},
+  "audio": {"codec": "aac", "config": "EZA=", "rate": 48000, "channels": 2},
   "markers": [{"id": "…", "start": 12.0, "end": 30.5, "tags": ["intro"]}],
   "tags": ["intro", "credits"]
 }
@@ -116,10 +118,10 @@ Videos and folders are named by **ids**, never by paths: `<folder number>/<path 
 | `frame` | `time` (s, video time) | Paused: shows that exact frame (Start's touch time, then jog steps) |
 | `step` | `frames` (±n) | Paused: moves by n frames from the frame shown (the jog strip, ±1 buttons) |
 | `marker_add` | `start`, `end`, `tags` | Result: the marker with its `id` |
-| `marker_edit` | `id`, and any of `start`, `end`, `tags` | |
-| `marker_delete` | `id` | |
+| `marker_edit` | `marker` (its id), and any of `start`, `end` (or `null`), `tags` | Result: the marker as saved |
+| `marker_delete` | `marker` (its id) | |
 
-For now, the marker commands answer `{"ok": false, "error": "Markers can't be changed from the phone yet."}`: writing markers waits for the tagger's store and its lock (see DESIGN.md). Until then, a marker's `id` is made from its times and tags, so it changes when the marker does.
+A marker's `id` never changes, even when the marker is edited. Its `tags` are cleaned up as in the tagger (spaces trimmed, a tag given twice kept once, whatever its case); it needs at least one, and `end`, when given, comes after `start`. Every change is saved at once, and the state's `markers` and `tags` follow.
 
 A command that can't be done answers `ok: false` with a sentence to show (an id outside the chosen folders, a number out of range, `part` with no tile enlarged…). `grid` with no video open sets the grid for the next one. `frame` and `step` pause first.
 

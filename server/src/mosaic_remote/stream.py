@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .protocol import video_frame
+from .protocol import audio_frame, video_frame
 
 FRAME_NS = 1_000_000_000 // 30
 KEEP_OPEN = 2  # pipelines kept: the grid, and the enlarged tile
@@ -41,11 +41,15 @@ class View:
 
 
 class Stream:
-    def __init__(self, on_frame, on_end, grid_factory=None):
+    def __init__(self, on_frame, on_end, grid_factory=None, on_audio=None):
         """on_frame(bytes, keyframe): a video frame ready to send; on_end(): the part
-        playing reached its end. Both are called from the stream's thread."""
+        playing reached its end; on_audio(bytes): a sound frame ready to send (the
+        enlarged tile's). Called from the stream's and the encoders' threads."""
         self.on_frame = on_frame
         self.on_end = on_end
+        self.on_audio = on_audio
+        self.clock_offset = {}  # grid → our pts minus its pts, from its last frame sent
+        self.audio_next = 0  # where the sound sent so far ends, on our clock
         self.grid_factory = grid_factory  # engine.Grid unless given (tests)
         self.jobs = queue.Queue()
         self.grids = {}  # key → Grid, most recently used last
@@ -141,7 +145,9 @@ class Stream:
         self.grids[view.key] = grid  # most recently used last
         while len(self.grids) > KEEP_OPEN:
             oldest = next(iter(self.grids))
-            self.grids.pop(oldest).close()
+            closing = self.grids.pop(oldest)
+            self.clock_offset.pop(closing, None)
+            closing.close()
         switched = grid is not self.active
         if self.active is not None and switched:
             self.active.playing = False
@@ -172,7 +178,12 @@ class Stream:
         def deliver(frame):
             self._deliver(grid, frame)
 
-        grid = factory(view.path, view.rows, view.cols, deliver, view.info, view.offsets, view.part)
+        def deliver_audio(data, pts):
+            self._deliver_audio(grid, data, pts)
+
+        sound = self.on_audio if self.on_audio is None else deliver_audio
+        grid = factory(view.path, view.rows, view.cols, deliver, view.info, view.offsets, view.part,
+                       sound)
         grid.loop = False
         grid.open(view.position)
         grid.packer.keyframe()
@@ -189,9 +200,20 @@ class Stream:
                 self.waiting_key = False
             pts = self.out * FRAME_NS
             self.out += 1
+            self.clock_offset[grid] = pts - frame.pts
         self.on_frame(
             video_frame(frame.data, pts, frame.tiles, frame.keyframe, frame.still), frame.keyframe
         )
+
+    def _deliver_audio(self, grid, data, pts):
+        """From the sound encoder's thread: put on our clock, beside the picture."""
+        with self.lock:
+            offset = self.clock_offset.get(grid)
+            if grid is not self.active or self.waiting_key or offset is None:
+                return
+            pts = max(pts + offset, self.audio_next)
+            self.audio_next = pts + 1024 * 1_000_000_000 // 48_000  # one AAC frame
+        self.on_audio(audio_frame(data, pts))
 
     def _close_all(self):
         with self.lock:
@@ -199,4 +221,5 @@ class Stream:
         for grid in self.grids.values():
             grid.close()
         self.grids.clear()
+        self.clock_offset.clear()
         self.serial = None

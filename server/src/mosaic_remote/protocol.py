@@ -26,6 +26,11 @@ NAMES = {HELLO: "hello", WELCOME: "welcome", COMMAND: "command", REPLY: "reply",
 HEADER = struct.Struct(">BI")
 MAX_PAYLOAD = 16 * 2**20  # more than any frame needs: a bigger length is a broken stream
 
+# The sound: AAC-LC, 48 kHz, stereo, always (the server converts whatever the file has).
+AUDIO_RATE = 48_000
+AUDIO_CHANNELS = 2
+AUDIO_CONFIG = bytes([0x11, 0x90])  # AudioSpecificConfig: AAC-LC (2), 48 kHz (3), 2 channels
+
 KEYFRAME = 0x01
 STILL = 0x02
 TILE = struct.Struct(">qHHHH")  # video time (µs), x, y, w, h

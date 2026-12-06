@@ -12,8 +12,8 @@ class Info:
 
 
 class FakeStream:
-    def __init__(self, on_frame, on_end):
-        self.on_frame, self.on_end = on_frame, on_end
+    def __init__(self, on_frame, on_end, on_audio=None):
+        self.on_frame, self.on_end, self.on_audio = on_frame, on_end, on_audio
         self.views = []
         self.stops = 0
         self.refreshes = 0

@@ -1,65 +1,77 @@
-"""The markers of the videos, read from the tagger's file.
+"""The markers of the videos, through mosaic-tagger's store.
 
-For now the server only reads them (to show them on the time bar, and count them in the
-picker), and never writes the file: writing waits for mosaic-tagger's store API and its
-lock, so that mosaic and the server can never overwrite each other's markers (see
-DESIGN.md, "What the other repositories need"). The file is read again whenever it
-changes on disk.
+The server opens the store with its lock, so mosaic and the server never change the
+markers at the same time: while mosaic runs, the server doesn't start ("Close mosaic
+first"), and while the server runs, mosaic shows the markers read-only. Every change
+is saved at once, by the store (which also keeps backups of markers.json).
 """
 
-import hashlib
-import json
-import os
+from mosaic_tagger.markers import MarkersLocked, MarkerStore, markers_path, split_tags
 
-from mosaic_tagger.markers import markers_path
+__all__ = ["MarkerBook", "MarkersLocked"]
+
+HOLDER = "mosaic-remote serve"
 
 
 class MarkerBook:
-    def __init__(self, path=None):
-        self.path = path or markers_path()
-        self.stamp = None
-        self.videos = {}
-        self.spare_tags = []
+    def __init__(self, path=None, store=None):
+        """Opens the markers, holding the lock (MarkersLocked if mosaic holds it)."""
+        self.store = store or MarkerStore(path or markers_path(), lock=HOLDER)
 
-    def _refresh(self):
-        try:
-            info = os.stat(self.path)
-        except OSError:
-            self.stamp, self.videos, self.spare_tags = None, {}, []
-            return
-        stamp = (info.st_mtime_ns, info.st_size)
-        if stamp == self.stamp:
-            return
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-            self.videos = data.get("videos", {})
-            self.spare_tags = list(data.get("tags", []))
-            self.stamp = stamp
-        except (OSError, ValueError, AttributeError):
-            pass  # being replaced: read it next time, keep what was read
+    def close(self):
+        self.store.close()
 
     def markers(self, path):
         """The video's markers, as the protocol sends them: {"id", "start", "end", "tags"}."""
-        self._refresh()
-        found = []
-        for m in self.videos.get(path, {}).get("markers", []):
-            tags = list(m.get("tags", []))
-            key = json.dumps([m.get("start"), m.get("end"), tags])
-            found.append({
-                "id": hashlib.sha1(key.encode()).hexdigest()[:12],
-                "start": m.get("start"), "end": m.get("end"), "tags": tags,
-            })  # fmt: skip
-        return found
+        return [marker_out(m) for m in self.store.markers(path)]
 
     def tags(self):
         """Every tag, the most used first, then those on no marker yet."""
-        self._refresh()
-        counts = {}
-        for entry in self.videos.values():
-            for m in entry.get("markers", []):
-                for tag in m.get("tags", []):
-                    counts[tag] = counts.get(tag, 0) + 1
-        ordered = sorted(counts, key=lambda tag: (-counts[tag], tag.lower()))
-        known = {tag.lower() for tag in ordered}
-        return ordered + [tag for tag in self.spare_tags if tag.lower() not in known]
+        return self.store.tags()
+
+    def add(self, path, start, end, tags):
+        marker = self.store.add(path, checked(start, end, tags))
+        return marker_out(marker)
+
+    def edit(self, path, marker_id, changes):
+        index = self.store.index(path, marker_id)
+        if index is None:
+            raise ValueError("That marker isn't there any more.")
+        old = self.store.markers(path)[index]
+        start = changes.get("start", old["start"])
+        end = changes["end"] if "end" in changes else old.get("end")
+        tags = changes.get("tags", old["tags"])
+        self.store.update(path, index, checked(start, end, tags))
+        return marker_out(self.store.markers(path)[self.store.index(path, marker_id)])
+
+    def delete(self, path, marker_id):
+        index = self.store.index(path, marker_id)
+        if index is None:
+            raise ValueError("That marker isn't there any more.")
+        self.store.remove(path, [index])
+
+
+def checked(start, end, tags):
+    """A marker as the store keeps it, or ValueError with a sentence for the phone."""
+    try:
+        start = round(float(start), 3)
+        end = None if end is None else round(float(end), 3)
+    except (TypeError, ValueError):
+        raise ValueError("The times must be numbers of seconds.") from None
+    if start < 0:
+        raise ValueError("The start can't be before the video's start.")
+    if end is not None and end <= start:
+        raise ValueError("The end must be after the start.")
+    if isinstance(tags, str):
+        tags = split_tags(tags)
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise ValueError("The tags must be a list of words.")
+    tags = split_tags(", ".join(tags))
+    if not tags:
+        raise ValueError("A marker needs at least one tag.")
+    return {"start": start, "end": end, "tags": tags}
+
+
+def marker_out(m):
+    return {"id": m.get("id"), "start": m.get("start"), "end": m.get("end"),
+            "tags": list(m.get("tags", []))}

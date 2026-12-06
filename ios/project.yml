@@ -1,0 +1,40 @@
+# XcodeGen: `xcodegen generate` in ios/ makes Mosaic.xcodeproj (not committed).
+# Signing is left to SideStore (or to your own Xcode): nothing personal belongs here.
+name: Mosaic
+options:
+  bundleIdPrefix: io.github.gridgoblin
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+packages:
+  MosaicKit:
+    path: MosaicKit
+targets:
+  Mosaic:
+    type: application
+    platform: iOS
+    sources: [Mosaic]
+    dependencies:
+      - package: MosaicKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.gridgoblin.mosaic
+        PRODUCT_NAME: Mosaic
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Mosaic
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: "The camera reads the QR code your computer shows, to pair with it."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Mosaic plays the videos your computer streams on your network."
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""

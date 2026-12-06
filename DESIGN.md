@@ -23,7 +23,7 @@ This file records what was decided and why. The messages themselves are in [PROT
 | Picking videos | A simple list (folders, then videos with their duration and marker count), only inside folders chosen in the settings |
 | Sound | Like the desktop: the grid is silent, the enlarged tile plays its sound |
 | Disconnect, locked screen | Pause and stop encoding; reconnecting resumes at the same point |
-| Markers | The server refuses to start while mosaic is open, so only one program edits them. Until the tagger's store and lock exist, the server only reads them (see "Where the work stands") |
+| Markers | Through mosaic-tagger's store and its lock: the server refuses to start while mosaic is open ("Close mosaic first"), and mosaic shows the markers read-only while the server runs |
 | Scope | Everything in the first version: watching, controls, picker, tagging, all gestures |
 
 ## One video, separate tiles
@@ -78,7 +78,7 @@ A Python package that depends on mosaic and mosaic-tagger. It uses mosaic only t
 ### Starting
 
 1. It reads its settings: the folders, the address and the port.
-2. It opens the markers through mosaic-tagger's store, which takes the markers lock. If mosaic is open, the lock is held, and it stops with "Close mosaic first: it is using the markers." Until that store exists, the server reads `markers.json` itself, read-only, again whenever it changes, and never writes it; the marker commands answer that they can't be used yet.
+2. It opens the markers through mosaic-tagger's store, which takes the markers lock (`markers.json.lock`). If mosaic is open, the lock is held, and it stops with "Close mosaic first: it is using the markers." Each change from the phone is saved at once, by the store.
 3. It listens on the computer's fixed address, set in the settings, and on port 47321 by default, on TLS with its own certificate. The certificate is made on first start and kept in `~/.config/mosaic/remote/`.
 4. `mosaic-remote serve --pair` also prints a QR code in the terminal for pairing a phone. The pairing token is valid for 5 minutes and for one use.
 
@@ -112,7 +112,9 @@ All the tiles play in step at the same point t within their parts. To get that f
 
 #### Enlarged tile
 
-A second pipeline plays only that tile, at 1920x1080 and with its sound (AAC). It is built as a grid of one tile, playing that tile's part (the engine's `Grid` takes each tile's offset and the part's length). The grid's pipelines stay open meanwhile, paused, so going back is quick; the stream keeps at most these two open. The sound isn't streamed yet.
+A second pipeline plays only that tile, at 1920x1080 and with its sound. It is built as a grid of one tile, playing that tile's part (the engine's `Grid` takes each tile's offset and the part's length). The grid's pipelines stay open meanwhile, paused, so going back is quick; the stream keeps at most these two open.
+
+The sound is decoded with the picture, converted to 48 kHz stereo, and taken frame by frame with the picture it goes with: each tick takes the sound up to the next picture's time, and gives it the picture's clock. An encoder of its own (`fdkaacenc`, else `avenc_aac`) makes AAC-LC frames of it. The caps need the channel mask, or the encoder refuses them.
 
 - Enlarging switches to it; going back to the grid switches back and resumes the grid where it was. Expect about 0.3 s each way.
 - Paused frame steps:
@@ -165,7 +167,7 @@ They stay generic: neither mentions mosaic-remote.
 - **mosaic-tagger:**
   - **A public store API:** open the markers, list the markers of a video by path or oshash, add, edit and delete a marker, list tags, and count markers per video. The tagger's window code would use it too.
   - **A lock:** whoever opens the store for writing holds `markers.json.lock`. A second program gets an error saying who holds it. Inside mosaic, that means the tagger shows the markers read-only with a warning, instead of overwriting another program's changes.
-- **mosaic:** export `expand` (videos of files and folders, in name order), `is_video` and `natural_key` in `mosaic.plugins`, next to `oshash` and `clock`. They only add to the API and break no plugin, so `API_VERSION` stays 1 (it goes up only for changes that break plugins). Done, on mosaic's `export-expand` branch.
+- **mosaic:** export `expand` (videos of files and folders, in name order), `is_video` and `natural_key` in `mosaic.plugins`, next to `oshash` and `clock`. They only add to the API and break no plugin, so `API_VERSION` stays 1 (it goes up only for changes that break plugins). Done.
 
 ## Build order
 
@@ -180,8 +182,9 @@ Everything ships in one version. This is only the order of the work:
 ### Where the work stands
 
 1. **Done.** The engine streams the grid; in-step and seek times are measured above.
-2. **Half done.** mosaic's export is done. The tagger's store API and lock are still to do: they change how `markers.json` gives markers their ids, so they come with care for the user's markers.
-3. **Done, but for two things:** the marker commands (they wait for step 2), and the enlarged tile's sound. Everything else runs: TLS, pairing, the picker, the state, every playback command, pinging, pausing when the phone goes away and resuming when it comes back. Tested over the network with a Python phone, with a fake stream, and once end to end with the real engine.
+2. **Done.** mosaic exports `expand`; the tagger's store has permanent marker ids, `index()`, and the lock (`MarkerStore(path, lock="name")`, or `read_only=True` to only show them).
+3. **Done.** TLS, pairing, the picker, the state, every playback command, the marker commands, the enlarged tile's sound, pinging, pausing when the phone goes away and resuming when it comes back. Tested over the network with a Python phone, with a fake stream, and end to end with the real engine (picture and sound decoded by ffmpeg). The Remote page of mosaic's Configuration sets the folders, address and port.
+4. **Written, not yet tried on a phone.** The app (`ios/`): pairing by QR code, the picker, the tiles (VideoToolbox, one layer per tile), the gestures, the time bar with the markers, the sound, the marker editor. GitHub builds it and publishes it for SideStore.
 
 ## Settled
 

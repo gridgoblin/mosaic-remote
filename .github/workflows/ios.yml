@@ -1,0 +1,107 @@
+# Builds the iPhone app unsigned (SideStore signs it on the phone) and publishes it,
+# with a SideStore source, in the "app-latest" release.
+name: iOS app
+
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Choose the newest Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Test MosaicKit
+        working-directory: ios/MosaicKit
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee ../test.log || {
+            grep -E "error:|failed" ../test.log | head -30 | sed 's/^/::error::/'
+            exit 1
+          }
+
+      - name: Make the Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -project Mosaic.xcodeproj -scheme Mosaic -configuration Release \
+            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} build 2>&1 | tee build.log || {
+            grep -E "error:" build.log | sort -u | head -40 | sed 's/^/::error::/'
+            exit 1
+          }
+
+      - name: Pack the .ipa and the SideStore source
+        working-directory: ios
+        env:
+          REPO: ${{ github.repository }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Mosaic.app Payload/
+          zip -qry Mosaic.ipa Payload
+          size=$(stat -f %z Mosaic.ipa)
+          version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Payload/Mosaic.app/Info.plist)
+          url="https://github.com/$REPO/releases/download/app-latest"
+          cat > sidestore.json <<EOF
+          {
+            "name": "Mosaic",
+            "identifier": "io.github.gridgoblin.mosaic.source",
+            "sourceURL": "$url/sidestore.json",
+            "apps": [{
+              "name": "Mosaic",
+              "bundleIdentifier": "io.github.gridgoblin.mosaic",
+              "developerName": "gridgoblin",
+              "subtitle": "Remote for the mosaic video player",
+              "localizedDescription": "Plays the mosaic grid your computer streams, and makes markers from the phone.",
+              "iconURL": "",
+              "tintColor": "#3B82F6",
+              "versions": [{
+                "version": "$version",
+                "buildVersion": "$BUILD",
+                "date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+                "size": $size,
+                "downloadURL": "$url/Mosaic.ipa",
+                "minOSVersion": "18.0"
+              }],
+              "appPermissions": {
+                "entitlements": [],
+                "privacy": {
+                  "NSCameraUsageDescription": "The camera reads the QR code your computer shows, to pair with it.",
+                  "NSLocalNetworkUsageDescription": "Mosaic plays the videos your computer streams on your network."
+                }
+              }
+            }],
+            "news": []
+          }
+          EOF
+          python3 -m json.tool sidestore.json > /dev/null
+
+      - name: Publish the release
+        working-directory: ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete app-latest --yes --cleanup-tag || true
+          gh release create app-latest Mosaic.ipa sidestore.json \
+            --title "iPhone app (latest build)" --prerelease \
+            --notes "Built from ${{ github.sha }}. Add this source in SideStore: https://github.com/${{ github.repository }}/releases/download/app-latest/sidestore.json"

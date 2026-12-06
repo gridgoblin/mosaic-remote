@@ -39,8 +39,8 @@ class Setup:
         self.library = Library([str(videos)], book, str(tmp_path / "durations.json"))
         self.streams = []
 
-        def stream(on_frame, on_end):
-            s = FakeStream(on_frame, on_end)
+        def stream(on_frame, on_end, on_audio):
+            s = FakeStream(on_frame, on_end, on_audio)
             self.streams.append(s)
             return s
 
@@ -225,8 +225,43 @@ async def test_frames_and_steps_for_precise_markers(s):
     await phone.ok("step", frames=3)
     await phone.until(lambda: phone.state["position"] == pytest.approx(7.6))
     assert phone.videos[-1][0] & 0b10  # a still frame
-    reply = await phone.cmd("marker_add", start=1.0, end=2.0, tags=["x"])
-    assert not reply["ok"] and "yet" in reply["error"]
+
+
+@run
+async def test_adding_editing_and_deleting_markers(s):
+    phone = await s.phone()
+    await phone.ok("open", video="0/film.mp4")
+    await phone.until(lambda: len(phone.state["markers"]) == 1)
+    added = (await phone.ok("marker_add", start=5.0, end=None, tags=["kiss", " Kiss", "night out"]))
+    assert added["tags"] == ["kiss", "night out"] and added["end"] is None and added["id"]
+    await phone.until(lambda: len(phone.state["markers"]) == 2)
+    assert "night out" in phone.state["tags"]
+    edited = await phone.ok("marker_edit", marker=added["id"], end=9.5)
+    assert edited == {**added, "end": 9.5}  # the same id
+    for bad in ({"start": 3.0, "end": 2.0, "tags": ["a"]}, {"start": -1, "tags": ["a"]},
+                {"start": 1.0, "tags": []}, {"start": "x", "tags": ["a"]}):
+        reply = await phone.cmd("marker_add", **bad)
+        assert not reply["ok"] and reply["error"].endswith(".")
+    assert not (await phone.cmd("marker_delete", marker="nope"))["ok"]
+    await phone.ok("marker_delete", marker=added["id"])
+    await phone.until(lambda: len(phone.state["markers"]) == 1)
+    with open(s.controller.markers.store.path) as f:
+        saved = json.load(f)  # saved at once
+    film = next(v for p, v in saved["videos"].items() if p.endswith("film.mp4"))
+    assert [m["tags"] for m in film["markers"]] == [["intro"]]
+
+
+def test_the_server_refuses_to_start_while_mosaic_holds_the_markers(tmp_path):
+    from mosaic_tagger.markers import MarkerStore
+
+    from mosaic_remote.markers import MarkersLocked
+
+    path = str(tmp_path / "markers.json")
+    mosaic = MarkerStore(path, lock="mosaic")
+    with pytest.raises(MarkersLocked):
+        MarkerBook(path)
+    mosaic.close()
+    MarkerBook(path).close()
 
 
 @run

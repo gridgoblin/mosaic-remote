@@ -55,6 +55,11 @@ class Session:
     def send_state(self, changed):
         self.send(json_frame(STATE, changed))
 
+    def send_audio(self, data):
+        """A sound frame: small, never dropped (the picture is, when the phone is slow)."""
+        if not self.closed.is_set():
+            self.send(data)
+
     def send_video(self, data, keyframe):
         """A video frame; when too many wait, frames are dropped up to the next keyframe,
         so the phone never decodes a picture with pieces missing."""

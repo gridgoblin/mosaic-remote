@@ -9,9 +9,11 @@ with the pipelines, in its own thread.
 """
 
 import asyncio
+import base64
 import os
 from concurrent.futures import ThreadPoolExecutor
 
+from .protocol import AUDIO_CHANNELS, AUDIO_CONFIG, AUDIO_RATE
 from .stream import View
 
 MAX_SIDE = 3  # a phone's screen is too small for more (DESIGN.md)
@@ -34,7 +36,8 @@ def number(msg, name, low=None, high=None, kind=float):
 
 class Controller:
     def __init__(self, library, markers, stream_factory, probe):
-        """stream_factory(on_frame, on_end) -> Stream; probe(path) -> VideoInfo (duration, fps)."""
+        """stream_factory(on_frame, on_end, on_audio) -> Stream; probe(path) -> VideoInfo
+        (duration, fps)."""
         self.library = library
         self.markers = markers
         self.probe = probe
@@ -43,7 +46,7 @@ class Controller:
         # of its own: asyncio's default one fails on Python 3.15's lazy imports.
         self.executor = ThreadPoolExecutor(4, thread_name_prefix="remote")
         self.session = None  # the phone connected, if any
-        self.stream = stream_factory(self._frame, self._ended)
+        self.stream = stream_factory(self._frame, self._ended, self._audio)
         self.path = None
         self.info = None
         self.serial = 0
@@ -59,7 +62,9 @@ class Controller:
             "playing": False,
             "volume": 80,
             "muted": False,
-            "audio": None,  # the enlarged tile's sound: not streamed yet
+            # The enlarged tile's sound: always AAC-LC, 48 kHz, stereo (PROTOCOL.md, "Sound").
+            "audio": {"codec": "aac", "config": base64.b64encode(AUDIO_CONFIG).decode(),
+                      "rate": AUDIO_RATE, "channels": AUDIO_CHANNELS},
             "markers": [],
             "tags": markers.tags() if markers else [],
         }
@@ -107,6 +112,12 @@ class Controller:
         loop, session = self.loop, self.session
         if loop is not None and session is not None:
             loop.call_soon_threadsafe(session.send_video, data, keyframe)
+
+    def _audio(self, data):
+        """From an encoder's thread: a sound frame for the phone."""
+        loop, session = self.loop, self.session
+        if loop is not None and session is not None:
+            loop.call_soon_threadsafe(session.send_audio, data)
 
     def _ended(self):
         if self.loop is not None:
@@ -251,10 +262,34 @@ class Controller:
         self.state["playing"] = False
         self._seek(self.state["position"] + frames / self.info.fps)
 
-    async def cmd_marker_add(self, _msg):
-        raise CommandError("Markers can't be changed from the phone yet.")
+    async def cmd_marker_add(self, msg):
+        self._need_video()
+        return self._marker_change(
+            self.markers.add, self.path, msg.get("start"), msg.get("end"), msg.get("tags", []))
 
-    cmd_marker_edit = cmd_marker_delete = cmd_marker_add
+    async def cmd_marker_edit(self, msg):
+        self._need_video()
+        changes = {k: msg[k] for k in ("start", "end", "tags") if k in msg}
+        return self._marker_change(self.markers.edit, self.path, str(msg.get("marker")), changes)
+
+    async def cmd_marker_delete(self, msg):
+        self._need_video()
+        self._marker_change(self.markers.delete, self.path, str(msg.get("marker")))
+
+    def _marker_change(self, change, *args):
+        """Does a change to the markers, then sends the video's markers and the tags."""
+        if self.markers is None:
+            raise CommandError("The markers can't be changed here.")
+        try:
+            result = change(*args)
+        except ValueError as error:
+            raise CommandError(str(error)) from None
+        except OSError as error:
+            raise CommandError(f"The markers couldn't be saved: {error.strerror}") from None
+        self.state["markers"] = self.markers.markers(self.path)
+        self.state["tags"] = self.markers.tags()
+        self.notify()
+        return result
 
     # The video and its parts
 

@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import stat
-import time
 
 import pytest
 
@@ -165,7 +164,7 @@ def test_durations_are_measured_once(tmp_path):
     assert str(video) in json.loads((tmp_path / "durations.json").read_text())
 
 
-def test_markers_are_read_never_written(tmp_path):
+def test_markers_come_from_the_tagger_store_with_stable_ids(tmp_path):
     path = tmp_path / "markers.json"
     data = {
         "videos": {
@@ -180,16 +179,12 @@ def test_markers_are_read_never_written(tmp_path):
         "tags": ["spare"],
     }
     path.write_text(json.dumps(data))
-    before = path.stat().st_mtime_ns
     book = MarkerBook(str(path))
     found = book.markers("/v.mkv")
     assert [m["start"] for m in found] == [5.0, 1.0]
-    assert found[0]["id"] == MarkerBook(str(path)).markers("/v.mkv")[0]["id"]  # stable
     assert book.tags() == ["b", "a", "spare"]
     assert book.markers("/other.mkv") == []
-    time.sleep(0.01)
-    data["videos"]["/v.mkv"]["markers"].pop()
-    path.write_text(json.dumps(data))
-    assert len(book.markers("/v.mkv")) == 1  # read again once changed
-    assert path.read_text() == json.dumps(data)  # never written by the server
-    assert path.stat().st_mtime_ns != before
+    book.close()
+    again = MarkerBook(str(path))
+    assert [m["id"] for m in again.markers("/v.mkv")] == [m["id"] for m in found]  # kept
+    again.close()

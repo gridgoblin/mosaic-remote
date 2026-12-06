@@ -23,7 +23,14 @@ gi.require_version("GstPbutils", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gst, GstApp, GstPbutils, GstVideo  # noqa: E402, F401 (GstApp: appsink and appsrc methods)
 
+from .protocol import AUDIO_CHANNELS, AUDIO_RATE  # noqa: E402
+
 Gst.init(None)
+
+# The enlarged tile's sound, as the encoder takes it (see protocol.AUDIO_CONFIG).
+# The channel mask (front left and right) is needed: without it the encoder refuses them.
+RAW_AUDIO = ("audio/x-raw,format=S16LE,layout=interleaved,"
+             f"rate={AUDIO_RATE},channels={AUDIO_CHANNELS},channel-mask=(bitmask)0x3")
 
 FRAME_W, FRAME_H = 1920, 1080
 FPS = 30
@@ -104,9 +111,13 @@ def buffer_bytes(buffer):
 
 class Tile:
     """One part of the video, decoded and shrunk to width x height (NV12, black bands
-    around a video of another shape), read frame by frame."""
+    around a video of another shape), read frame by frame. With sound, its sound is read
+    too, as 48 kHz stereo (only the enlarged tile has sound)."""
 
-    def __init__(self, path, width, height):
+    def __init__(self, path, width, height, sound=False):
+        self.sound = sound
+        self.audio_sink = None
+        self.audio_next = None  # read, not yet due
         self.pipeline = Gst.Pipeline.new()
         source = make("filesrc", location=path)
         decode = make("decodebin3")
@@ -130,6 +141,21 @@ class Tile:
             self._video_linked = True
             pad.link(self.convert.get_static_pad("sink"))
             return
+        audio = caps.get_structure(0).get_name().startswith("audio/")
+        if audio and self.sound and self.audio_sink is None:
+            # Never full: the video's sink holds the pipeline back, not this one.
+            elements = [make("audioconvert"), make("audioresample"),
+                        make("capsfilter", caps=Gst.Caps.from_string(RAW_AUDIO)),
+                        make("appsink", sync=False, max_buffers=0, drop=False)]
+            for element in elements:
+                self.pipeline.add(element)
+            for a, b in zip(elements, elements[1:], strict=False):
+                a.link(b)
+            for element in elements:
+                element.sync_state_with_parent()
+            pad.link(elements[0].get_static_pad("sink"))
+            self.audio_sink = elements[-1]
+            return
         sink = make("fakesink", sync=False)  # the sound: only the enlarged tile plays it
         sink.set_property("async", False)
         self.pipeline.add(sink)
@@ -144,7 +170,7 @@ class Tile:
 
     def seek(self, at):
         """Goes to video time `at`, exactly (the frame at or just after it)."""
-        self.current = self.next = None
+        self.current = self.next = self.audio_next = None
         self.pipeline.seek_simple(
             Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE, int(at * Gst.SECOND))
 
@@ -158,6 +184,24 @@ class Tile:
         buffer = sample.get_buffer()
         at = sample.get_segment().to_stream_time(Gst.Format.TIME, buffer.pts)
         return sample, at / Gst.SECOND
+
+    def audio_until(self, t):
+        """The sound decoded so far that starts before video time t: [(buffer, its video
+        time)], in order. A seek flushes what was decoded before it."""
+        found = []
+        while self.audio_sink is not None:
+            if self.audio_next is None:
+                sample = self.audio_sink.try_pull_sample(0)
+                if sample is None:
+                    break
+                buffer = sample.get_buffer()
+                at = sample.get_segment().to_stream_time(Gst.Format.TIME, buffer.pts)
+                self.audio_next = (buffer, at / Gst.SECOND)
+            if self.audio_next[1] >= t:
+                break
+            found.append(self.audio_next)
+            self.audio_next = None
+        return found
 
     def frame_at(self, t, timeout=5.0):
         """The frame to show at video time t: the last one that starts at or before t
@@ -244,6 +288,60 @@ class Packer:
         self.pipeline.set_state(Gst.State.NULL)
 
 
+class AudioEncoder:
+    """The enlarged tile's sound to AAC-LC frames (raw, without ADTS headers):
+    appsrc → AAC encoder → on_audio(data, pts in ns on the grid's clock)."""
+
+    def __init__(self, on_audio):
+        self.on_audio = on_audio
+        self.pipeline = Gst.Pipeline.new()
+        self.source = make("appsrc", format="time", is_live=False, block=False,
+                           caps=Gst.Caps.from_string(RAW_AUDIO))
+        try:
+            aac = make("fdkaacenc", bitrate=128_000)
+        except RuntimeError:
+            aac = make("avenc_aac", bitrate=128_000)
+        caps = make("capsfilter", caps=Gst.Caps.from_string(
+            "audio/mpeg,mpegversion=4,stream-format=raw"))
+        self.sink = make("appsink", sync=False, max_buffers=0, drop=False)
+        chain = (self.source, aac, caps, self.sink)
+        for element in chain:
+            self.pipeline.add(element)
+        for a, b in zip(chain, chain[1:], strict=False):
+            a.link(b)
+        self.pipeline.set_state(Gst.State.PLAYING)
+        self.next_pts = 0  # where the sound pushed so far ends: never pushed backwards
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def push(self, buffer, pts, discont=False):
+        buffer = buffer.copy()
+        pts = max(pts, self.next_pts)
+        buffer.pts = pts
+        buffer.dts = Gst.CLOCK_TIME_NONE
+        if discont:
+            buffer.set_flags(Gst.BufferFlags.DISCONT)
+        if buffer.duration != Gst.CLOCK_TIME_NONE:
+            self.next_pts = pts + buffer.duration
+        self.source.emit("push-buffer", buffer)
+
+    def _read(self):
+        while True:
+            sample = self.sink.try_pull_sample(Gst.SECOND)
+            if sample is None:
+                if self.sink.is_eos():
+                    return
+                continue
+            buffer = sample.get_buffer()
+            pts = sample.get_segment().to_running_time(Gst.Format.TIME, buffer.pts)
+            self.on_audio(buffer_bytes(buffer), pts)
+
+    def close(self):
+        self.source.emit("end-of-stream")
+        self._reader.join(5)
+        self.pipeline.set_state(Gst.State.NULL)
+
+
 @dataclass
 class Frame:
     """One encoded frame, as the phone gets it."""
@@ -265,7 +363,7 @@ class Grid:
     of the grid: an enlarged tile is a 1x1 grid with its part's offset and length."""
 
     def __init__(self, path, rows, cols, on_frame, info=None, offsets=None,
-                 part=None):
+                 part=None, on_audio=None):
         self.info = info or probe(path)
         self.parts = rows * cols
         self.part = part if part is not None else self.info.duration / self.parts
@@ -276,7 +374,12 @@ class Grid:
             raise ValueError("one offset per tile")
         self.rects = tile_rects(rows, cols)
         self.on_frame = on_frame
-        self.tiles = [Tile(path, w, h) for _x, _y, w, h in self.rects]
+        # Sound only for an enlarged tile (a grid of one), when someone takes it.
+        sound = on_audio is not None and self.parts == 1
+        self.tiles = [Tile(path, w, h, sound) for _x, _y, w, h in self.rects]
+        self.on_audio = on_audio
+        self.audio = AudioEncoder(self._audio_encoded) if sound else None
+        self._audio_discont = True
         self.position = 0.0
         self.playing = False
         self.loop = True  # at the end of the parts: from their start again, or stop (ended)
@@ -307,6 +410,7 @@ class Grid:
         self.position = min(max(position, 0.0), last)
         for n, tile in enumerate(self.tiles):
             tile.seek(self.offset(n) + self.position)
+        self._audio_discont = True
         self.packer.keyframe()
 
     def tick(self):
@@ -319,6 +423,8 @@ class Grid:
             times = [at for _sample, at in frames]
             self._shown[frame_number(self._pts)] = (times, not self.playing)
         self.packer.push([sample for sample, _at in frames], self._pts)
+        if self.audio is not None and self.playing:
+            self._push_audio()
         self._pts += Gst.SECOND // FPS
         if self.playing:
             self.position += TICK
@@ -351,6 +457,20 @@ class Grid:
         self.playing = False
         return made, late
 
+    def _push_audio(self):
+        """The sound of this frame's time, on the same clock as the picture."""
+        now = self.offset(0) + self.position
+        for buffer, at in self.tiles[0].audio_until(now + TICK):
+            if at < now - 0.25:
+                continue  # left from a pause: too late to be heard with this picture
+            self.audio.push(buffer, max(self._pts + int((at - now) * Gst.SECOND), 0),
+                            self._audio_discont)
+            self._audio_discont = False
+
+    def _audio_encoded(self, data, pts):
+        if self.on_audio is not None:
+            self.on_audio(data, pts)
+
     def _encoded(self, data, pts, keyframe):
         with self._lock:
             # The compositor puts its frames on its own grid of times, a nanosecond or
@@ -361,5 +481,7 @@ class Grid:
 
     def close(self):
         self.packer.close()
+        if self.audio is not None:
+            self.audio.close()
         for tile in self.tiles:
             tile.close()

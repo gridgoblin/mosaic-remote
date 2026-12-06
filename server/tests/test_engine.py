@@ -35,8 +35,9 @@ def clip(tmp_path_factory):
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi",
          "-i", "testsrc2=size=640x360:rate=30:duration=90",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=90",
          "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-bf", "0",
-         "-pix_fmt", "yuv420p", str(path)],
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "1", str(path)],
         check=True,
     )  # fmt: skip
     return folder
@@ -52,14 +53,32 @@ def decodes(data):
     return int(json.loads(out.stdout)["streams"][0]["nb_read_frames"])
 
 
+def decodes_aac(frames):
+    """Whether ffmpeg decodes these raw AAC-LC frames (48 kHz stereo, wrapped in ADTS
+    headers here): the number of frames."""
+    adts = b""
+    for data in frames:
+        size = len(data) + 7
+        # ADTS: sync, MPEG-4, no CRC; LC (1), 48 kHz (3), 2 channels; the frame's size.
+        header = bytes([0xFF, 0xF1, (1 << 6) | (3 << 2), (2 << 6) | (size >> 11),
+                        (size >> 3) & 0xFF, ((size & 7) << 5) | 0x1F, 0xFC])
+        adts += header + data
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-f", "aac", "-count_frames",
+         "-show_entries", "stream=nb_read_frames", "-of", "json", "-"],
+        input=adts, capture_output=True, check=True,
+    )  # fmt: skip
+    return int(json.loads(out.stdout)["streams"][0]["nb_read_frames"])
+
+
 def test_the_phone_gets_the_grid_and_the_enlarged_tile(clip, tmp_path):
     async def go():
         markers = MarkerBook(str(tmp_path / "markers.json"))
         library = Library([str(clip)], markers, str(tmp_path / "durations.json"))
         streams = []
 
-        def stream(on_frame, on_end):
-            streams.append(Stream(on_frame, on_end))
+        def stream(on_frame, on_end, on_audio):
+            streams.append(Stream(on_frame, on_end, on_audio=on_audio))
             return streams[-1]
 
         controller = Controller(library, markers, stream, probe)
@@ -95,8 +114,11 @@ def test_the_phone_gets_the_grid_and_the_enlarged_tile(clip, tmp_path):
             big = await frames_where(lambda v: len(v[2]) == 1)
             assert big[0] & 1 and times(big)[0] == pytest.approx(45.0, abs=FRAME)
             assert big[2][0][1] == (0, 0, 1920, 1080)
+            assert phone.audios == []  # the grid is silent
+            assert phone.state["audio"]["config"] == "EZA="
             await phone.ok("play")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(1.5)
+            heard = list(phone.audios)
             await phone.ok("shrink")
             back = await frames_where(lambda v: len(v[2]) == 9)
             assert back[0] & 1 and times(back)[0] == pytest.approx(
@@ -107,6 +129,14 @@ def test_the_phone_gets_the_grid_and_the_enlarged_tile(clip, tmp_path):
             assert pts == sorted(pts) and len(set(pts)) == len(pts)  # one clock, going up
             stream_bytes = b"".join(v[3] for v in phone.videos)
             assert decodes(stream_bytes) >= len(phone.videos) - 2
+
+            # The enlarged tile's sound: about a second of AAC, on the picture's clock.
+            assert len(heard) > 25
+            audio_pts = [p for p, _data in heard]
+            assert audio_pts == sorted(audio_pts)
+            video_pts = [v[1] for v in phone.videos if len(v[2]) == 1]
+            assert video_pts[0] - 500_000 < audio_pts[0] < video_pts[-1] + 500_000
+            assert decodes_aac([data for _p, data in heard]) >= len(heard) - 2
 
             phone.close()
             await phone.closed.wait()
